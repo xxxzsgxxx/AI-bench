@@ -1,856 +1,673 @@
+
 #!/usr/bin/env python3
 """
-增强版大模型对话客户端 v0.0.1-scott
-支持: 模型扫描/切换、API Key管理、系统提示词、参数调整、对话导出、连接速度测试、
-      自动重试、ITL统计、启动时交互选择模型、Markdown渲染、流式/非流式切换等
+chatllm.py — Textual TUI 大模型对话工具 (v2.7)
+功能特性：
+1. 修复 Markdown 表格显示为源码的问题（自动解包代码块）。
+2. 修复表格样式问题：增加完整的外框和竖线（使用 Rich Table SQUARE 样式）。
+3. 修复表格内容过长不自动换行的问题。
+4. 添加详细的调试信息，确保问题可追踪。
+5. 支持流式输出、Esc中断、思考过程折叠、历史记录。
+6. 使用 TextArea 替代 Input，支持多行粘贴输入。
+7. 多行用户消息在聊天记录中自动折叠显示。
 """
-
-import os
-import sys
-import time
+import argparse
+import datetime
 import json
-import readline
-import requests
-from datetime import datetime
-from argparse import ArgumentParser
-from typing import Dict, List, Optional, Any, Tuple
-
-# 尝试导入 rich 用于 Markdown 渲染
-try:
-    from rich.console import Console
-    from rich.markdown import Markdown
-    RICH_AVAILABLE = True
-except ImportError:
-    RICH_AVAILABLE = False
-
-VERSION = "0.0.1-scott"
-
-# 重试配置
-MAX_RETRIES = 3
-RETRY_BACKOFF_FACTOR = 1.5
-RETRY_STATUS_FORCELIST = {429, 500, 502, 503, 504}
-
-
-def retry_request(func, *args, **kwargs):
-    """带重试的请求包装器"""
-    retries = 0
-    last_exception = None
-    while retries <= MAX_RETRIES:
-        try:
-            return func(*args, **kwargs)
-        except (requests.exceptions.Timeout,
-                requests.exceptions.ConnectionError,
-                requests.exceptions.HTTPError) as e:
-            last_exception = e
-            retries += 1
-            if retries > MAX_RETRIES:
-                break
-            if isinstance(e, requests.exceptions.HTTPError) and e.response is not None:
-                if e.response.status_code not in RETRY_STATUS_FORCELIST:
-                    raise
-            wait_time = RETRY_BACKOFF_FACTOR ** retries
-            print(f"\033[33m[网络请求失败，{wait_time:.1f}秒后进行第{retries}次重试...]\033[0m")
-            time.sleep(wait_time)
-    raise last_exception
-
-
-class ConfigManager:
-    """配置管理器"""
-
-    DEFAULT_CONFIG = {
-        "api_url": "https://api.openai.com",
-        "api_key": "key",
-        "model": "gpt-3.5-turbo",
-        "temperature": 0.7,
-        "top_p": 1.0,
-        "max_tokens": 2048,
-        "system_prompt": None,
-        "streaming_mode": False,   # 新增：默认非流式，以支持 Markdown 渲染
-    }
-
-    def __init__(self):
-        self.config_file = os.path.expanduser("~/.chatllm_config.json")
-        self.config = self._load_config()
-
-    def _load_config(self) -> Dict:
-        config = self.DEFAULT_CONFIG.copy()
-        if os.path.exists(self.config_file):
-            try:
-                with open(self.config_file, "r") as f:
-                    saved = json.load(f)
-                    config.update(saved)
-            except:
-                pass
-        if "OPENAI_API_KEY" in os.environ:
-            config["api_key"] = os.environ["OPENAI_API_KEY"]
-        if "OPENAI_BASE_URL" in os.environ:
-            config["api_url"] = os.environ["OPENAI_BASE_URL"]
-        if "OPENAI_API_URL" in os.environ:
-            config["api_url"] = os.environ["OPENAI_API_URL"]
-        if "OPENAI_MODEL" in os.environ:
-            config["model"] = os.environ["OPENAI_MODEL"]
-        return config
-
-    def save_config(self):
-        try:
-            with open(self.config_file, "w") as f:
-                json.dump(self.config, f, indent=2)
-            return True
-        except:
-            return False
-
-    def update(self, **kwargs):
-        for key, value in kwargs.items():
-            if key in self.DEFAULT_CONFIG:
-                self.config[key] = value
-
-
-class SessionManager:
-    """多会话管理系统"""
-
-    def __init__(self):
-        self.sessions = {}
-        self.current_id = 0
-
-    def create_session(self, system_prompt: Optional[str] = None):
-        self.current_id += 1
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        self.sessions[self.current_id] = {
-            "messages": messages,
-            "created": time.time(),
-            "token_usage": 0,
-            "metrics": {},
-        }
-        return self.current_id
-
-    def clear_current_session(self):
-        if self.current_id in self.sessions:
-            session = self.sessions[self.current_id]
-            system_msgs = [m for m in session["messages"] if m["role"] == "system"]
-            session["messages"] = system_msgs
-            session["token_usage"] = 0
-            session["metrics"] = {}
-
-
-class ChatClient:
-    def __init__(self, config_manager: ConfigManager):
-        self.config = config_manager
-        self.api_url = self._normalize_api_url(self.config.config["api_url"])
-        self.headers = {"Authorization": f"Bearer {self.config.config['api_key']}"}
-        self.model = self.config.config["model"]
-        self.sessions = SessionManager()
-        self.current_session = self.sessions.create_session(
-            self.config.config.get("system_prompt")
-        )
-        self.history_file = os.path.expanduser("~/.chat_client_history")
-        self.available_models = []
-        self.streaming_mode = self.config.config.get("streaming_mode", False)
-        self.markdown_enabled = RICH_AVAILABLE
-        if not self.markdown_enabled:
-            print("\033[33m[提示] 未安装 rich 库，Markdown 渲染将使用纯文本。可用 pip install rich 安装以获得更好体验。\033[0m")
-        self._init_readline()
-        self._init_log_file()
-
-    def _init_log_file(self):
-        today = datetime.now().strftime("%Y-%m-%d")
-        self.log_file = f"_chatllm_{today}.log"
-
-    def _append_to_log(self, user_msg: str, assistant_msg: str):
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        try:
-            with open(self.log_file, "a", encoding="utf-8") as f:
-                f.write(f"[{timestamp}] User:\n{user_msg}\n\n")
-                f.write(f"[{timestamp}] Assistant:\n{assistant_msg}\n\n")
-                f.write("-" * 60 + "\n")
-        except Exception as e:
-            print(f"\033[31m[日志保存失败] {str(e)}\033[0m")
-
-    def test_connection_speed(self):
-        print("\033[33m[正在测试连接速度...]\033[0m")
-        try:
-            start = time.time()
-            response = retry_request(
-                requests.get,
-                f"{self.api_url}/models",
-                headers=self.headers,
-                timeout=10
-            )
-            elapsed = time.time() - start
-            if response.status_code == 200:
-                print(f"\033[32m✅ 连接成功 | 延迟: {elapsed*1000:.1f} ms\033[0m")
-            else:
-                print(f"\033[31m❌ 连接失败 | HTTP {response.status_code}\033[0m")
-            return elapsed
-        except Exception as e:
-            print(f"\033[31m❌ 连接失败 | 错误: {str(e)}\033[0m")
-            return None
-
-    def update_api_key(self, api_key: str):
-        self.config.update(api_key=api_key)
-        self.headers = {"Authorization": f"Bearer {api_key}"}
-        print(f"\033[33m[API Key 已更新]\033[0m")
-
-    def update_api_url(self, api_url: str):
-        self.api_url = self._normalize_api_url(api_url)
-        self.config.update(api_url=api_url)
-        print(f"\033[33m[API URL 已更新: {self.api_url}]\033[0m")
-
-    def _normalize_api_url(self, url):
-        url = url.rstrip("/")
-        if not url.endswith("/v1"):
-            url += "/v1"
-        return url
-
-    def _init_readline(self):
-        try:
-            import atexit
-            readline.parse_and_bind("tab: complete")
-            readline.set_completer(self._completer)
-            readline.set_history_length(100)
-            if os.path.exists(self.history_file):
-                try:
-                    readline.read_history_file(self.history_file)
-                except:
-                    pass
-            atexit.register(self._save_history)
-        except ImportError:
-            pass
-
-    def _save_history(self):
-        try:
-            readline.write_history_file(self.history_file)
-        except:
-            pass
-
-    def _completer(self, text, state):
-        commands = [
-            "/new", "/list", "/switch", "/exit", "/models", "/model",
-            "/select", "/key", "/url", "/system", "/params", "/export",
-            "/config", "/clear", "/save", "/ping", "/help", "/stream", "/markdown"
-        ]
-        matches = [c for c in commands if c.startswith(text)]
-        return matches[state] if state < len(matches) else None
-
-    def _fetch_models(self) -> List[str]:
-        try:
-            response = retry_request(
-                requests.get,
-                f"{self.api_url}/models",
-                headers=self.headers,
-                timeout=10
-            )
-            response.raise_for_status()
-            data = response.json()
-            models = data.get("data", [])
-            return [m["id"] for m in models]
-        except Exception as e:
-            print(f"\033[31m扫描模型失败: {str(e)}\033[0m")
-            return []
-
-    def list_models(self, show_ui=True):
-        self.available_models = self._fetch_models()
-        if not show_ui:
-            return
-        if not self.available_models:
-            print("\033[31m未找到可用模型\033[0m")
-            return
-        print(f"\n\033[33m[可用模型列表 ({len(self.available_models)} 个)]\033[0m")
-        for i, model_id in enumerate(self.available_models, 1):
-            marker = " \033[32m*\033[0m" if model_id == self.model else ""
-            print(f"{i:3d}. {model_id}{marker}")
-        print("\n\033[36m提示：输入 /model <数字> 或 /select <数字> 快速切换模型\033[0m")
-
-    def prompt_for_model_selection(self):
-        print("\033[33m[正在连接API并扫描可用模型...]\033[0m")
-        self.available_models = self._fetch_models()
-        if not self.available_models:
-            print("\033[31m无法获取模型列表，使用配置中的默认模型\033[0m")
-            return
-        if len(self.available_models) == 1:
-            self.model = self.available_models[0]
-            self.config.update(model=self.model)
-            print(f"\033[33m[唯一可用模型: {self.model}，已自动选择]\033[0m")
-            return
-        print("\n\033[33m[请选择要使用的模型]\033[0m")
-        for i, model_id in enumerate(self.available_models, 1):
-            print(f"{i}. {model_id}")
-        while True:
-            try:
-                choice = input(f"\033[36m请输入数字 (1-{len(self.available_models)}): \033[0m").strip()
-                if not choice:
-                    continue
-                idx = int(choice) - 1
-                if 0 <= idx < len(self.available_models):
-                    self.model = self.available_models[idx]
-                    self.config.update(model=self.model)
-                    print(f"\033[33m[已选择模型: {self.model}]\033[0m")
-                    break
-                else:
-                    print(f"\033[31m请输入1到{len(self.available_models)}之间的数字\033[0m")
-            except ValueError:
-                print("\033[31m请输入有效数字\033[0m")
-
-    def switch_model(self, model_identifier: str):
-        if model_identifier.isdigit():
-            idx = int(model_identifier) - 1
-            if 0 <= idx < len(self.available_models):
-                model_name = self.available_models[idx]
-                self.model = model_name
-                self.config.update(model=model_name)
-                print(f"\033[33m[已切换至模型: {model_name} (序号 {model_identifier})]\033[0m")
-                return True
-            else:
-                print(f"\033[31m错误: 序号 {model_identifier} 超出范围 (1-{len(self.available_models)})\033[0m")
-                return False
-        else:
-            self.model = model_identifier
-            self.config.update(model=model_identifier)
-            print(f"\033[33m[已切换至模型: {model_identifier}]\033[0m")
-            return True
-
-    def set_system_prompt(self, prompt: str):
-        session = self.sessions.sessions[self.current_session]
-        session["messages"] = [m for m in session["messages"] if m["role"] != "system"]
-        if prompt:
-            session["messages"].insert(0, {"role": "system", "content": prompt})
-            self.config.update(system_prompt=prompt)
-            print(f"\033[33m[系统提示词已设置]\033[0m")
-        else:
-            self.config.update(system_prompt=None)
-            print("\033[33m[系统提示词已清除]\033[0m")
-
-    def update_params(self, **kwargs):
-        valid_params = {}
-        for key in ["temperature", "top_p", "max_tokens"]:
-            if key in kwargs:
-                valid_params[key] = kwargs[key]
-        self.config.update(**valid_params)
-        for key, value in valid_params.items():
-            print(f"\033[33m[{key} = {value}]\033[0m")
-
-    def show_config(self):
-        print("\n\033[33m[当前配置]")
-        print(f"版本: {VERSION}")
-        print(f"API URL: {self.api_url}")
-        print(f"API Key: {self.config.config['api_key'][:20]}...")
-        print(f"Model: {self.model}")
-        print(f"Temperature: {self.config.config['temperature']}")
-        print(f"Top P: {self.config.config['top_p']}")
-        print(f"Max Tokens: {self.config.config['max_tokens']}")
-        print(f"流式模式: {'开启' if self.streaming_mode else '关闭'}")
-        print(f"Markdown渲染: {'启用' if self.markdown_enabled else '禁用'}")
-        system_prompt = self.config.config.get("system_prompt")
-        if system_prompt:
-            print(f"System Prompt: {system_prompt[:50]}...")
-        print(f"当前会话: {self.current_session}")
-        print(f"会话总数: {len(self.sessions.sessions)}")
-        print(f"日志文件: {self.log_file}\033[0m")
-
-    def export_conversation(self, filename: str):
-        session = self.sessions.sessions[self.current_session]
-        try:
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write(f"# 对话导出 - {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-                for msg in session["messages"]:
-                    role = msg["role"]
-                    content = msg["content"]
-                    if role == "system":
-                        f.write(f"**System:** {content}\n\n")
-                    elif role == "user":
-                        f.write(f"**User:** {content}\n\n")
-                    elif role == "assistant":
-                        f.write(f"**Assistant:** {content}\n\n")
-            print(f"\033[33m[对话已导出至: {filename}]\033[0m")
-        except Exception as e:
-            print(f"\033[31m导出失败: {str(e)}\033[0m")
-
-    def _handle_command(self, input_cmd):
-        cmd = input_cmd.strip()
-        cmd_lower = cmd.lower()
-
-        if cmd_lower == "/new":
-            new_id = self.sessions.create_session(self.config.config.get("system_prompt"))
-            print(f"\033[33m[新会话 {new_id} 已创建]\033[0m")
-            return True
-
-        elif cmd_lower.startswith("/switch"):
-            try:
-                parts = cmd.split()
-                if len(parts) < 2:
-                    print("\033[31m用法: /switch <会话ID>\033[0m")
-                    return True
-                session_id = int(parts[1])
-                if session_id in self.sessions.sessions:
-                    self.current_session = session_id
-                    print(f"\033[33m[已切换至会话 {session_id}]\033[0m")
-                else:
-                    print("\033[31m错误: 会话ID不存在\033[0m")
-            except ValueError:
-                print("\033[31m用法: /switch <会话ID>\033[0m")
-            return True
-
-        elif cmd_lower == "/list":
-            print("\n\033[33m[活跃会话列表]")
-            for sid, sess in self.sessions.sessions.items():
-                stats = f"消息数: {len(sess['messages']) // 2} | Tokens: {sess['token_usage']}"
-                marker = " *" if sid == self.current_session else ""
-                print(f"{sid}.\t{stats}{marker}")
-            return True
-
-        elif cmd_lower == "/models":
-            self.list_models(show_ui=True)
-            return True
-
-        elif cmd_lower.startswith("/model "):
-            parts = cmd.split(None, 1)
-            if len(parts) < 2:
-                print("\033[31m用法: /model <模型名称或序号>\033[0m")
-            else:
-                self.switch_model(parts[1])
-            return True
-
-        elif cmd_lower.startswith("/select "):
-            parts = cmd.split(None, 1)
-            if len(parts) < 2:
-                print("\033[31m用法: /select <数字序号>\033[0m")
-            else:
-                self.switch_model(parts[1])
-            return True
-
-        elif cmd_lower.startswith("/key "):
-            parts = cmd.split(None, 1)
-            if len(parts) < 2:
-                print("\033[31m用法: /key <API_KEY>\033[0m")
-            else:
-                self.update_api_key(parts[1])
-            return True
-
-        elif cmd_lower.startswith("/url "):
-            parts = cmd.split(None, 1)
-            if len(parts) < 2:
-                print("\033[31m用法: /url <API_URL>\033[0m")
-            else:
-                self.update_api_url(parts[1])
-            return True
-
-        elif cmd_lower.startswith("/system"):
-            parts = cmd.split(None, 1)
-            prompt = parts[1] if len(parts) > 1 else ""
-            self.set_system_prompt(prompt)
-            return True
-
-        elif cmd_lower.startswith("/params"):
-            parts = cmd.split()[1:]
-            if not parts:
-                print("\033[33m用法: /params temp=<value> top_p=<value> max_tokens=<value>\033[0m")
-                print("\033[33m示例: /params temp=0.8 top_p=0.9\033[0m")
-                return True
-            params = {}
-            for part in parts:
-                if "=" in part:
-                    key, value = part.split("=", 1)
-                    try:
-                        if key in ["temp", "temperature"]:
-                            params["temperature"] = float(value)
-                        elif key == "top_p":
-                            params["top_p"] = float(value)
-                        elif key in ["max_tokens", "tokens"]:
-                            params["max_tokens"] = int(value)
-                    except ValueError:
-                        print(f"\033[31m无效参数: {part}\033[0m")
-            if params:
-                self.update_params(**params)
-            return True
-
-        elif cmd_lower.startswith("/export"):
-            parts = cmd.split(None, 1)
-            if len(parts) < 2:
-                print("\033[31m用法: /export <文件名>\033[0m")
-            else:
-                self.export_conversation(parts[1])
-            return True
-
-        elif cmd_lower == "/config":
-            self.show_config()
-            return True
-
-        elif cmd_lower == "/clear":
-            self.sessions.clear_current_session()
-            print("\033[33m[当前会话已清空]\033[0m")
-            return True
-
-        elif cmd_lower == "/save":
-            if self.config.save_config():
-                print("\033[33m[配置已保存至 ~/.chatllm_config.json]\033[0m")
-            else:
-                print("\033[31m配置保存失败\033[0m")
-            return True
-
-        elif cmd_lower == "/ping":
-            self.test_connection_speed()
-            return True
-
-        elif cmd_lower == "/stream":
-            self.streaming_mode = not self.streaming_mode
-            self.config.update(streaming_mode=self.streaming_mode)
-            print(f"\033[33m[流式模式已{'开启' if self.streaming_mode else '关闭'}]\033[0m")
-            return True
-
-        elif cmd_lower == "/markdown":
-            if not RICH_AVAILABLE:
-                print("\033[31m[错误] 未安装 rich 库，无法启用 Markdown 渲染。请运行 pip install rich\033[0m")
-                return True
-            self.markdown_enabled = not self.markdown_enabled
-            print(f"\033[33m[Markdown 渲染已{'启用' if self.markdown_enabled else '禁用'}]\033[0m")
-            return True
-
-        elif cmd_lower == "/help":
-            self._show_help()
-            return True
-
-        return False
-
-    def _show_help(self):
-        help_text = f"""
-\033[33m[命令帮助] 版本 {VERSION}
-
-会话管理:
-  /new              创建新会话
-  /list             列出所有会话
-  /switch <id>      切换到指定会话
-  /clear            清空当前会话历史
-
-模型管理:
-  /models           扫描并列出可用模型（支持数字序号）
-  /model <名称|序号> 切换模型，例如 /model 3 或 /model gpt-4
-  /select <序号>    同 /model <序号>
-
-API配置:
-  /key <api_key>    设置API Key
-  /url <base_url>   设置API Base URL
-  /config           显示当前配置
-  /save             保存配置到文件
-  /ping             测试API连接速度
-
-对话增强:
-  /system <prompt>  设置系统提示词
-  /params ...       设置生成参数
-  /export <file>    导出当前对话
-  /stream           切换流式/非流式模式（非流式支持Markdown渲染）
-  /markdown         切换Markdown渲染开关（需rich库）
-
-其他:
-  /help             显示此帮助
-  exit/quit         退出程序
-
-注意: 对话历史会自动保存到 _chatllm_YYYY-MM-DD.log 文件中
-\033[0m"""
-        print(help_text)
-
-    def _show_metrics(self, metrics):
-        if not metrics["first_token"]:
-            print("\033[31m未收到有效响应\033[0m")
-            return
-        total_time = time.time() - metrics["start_time"]
-        generation_time = metrics["last_token"] - metrics["first_token"]
-        avg_itl_ms = metrics.get("avg_itl_ms", 0.0)
-        print(f"\n\033[33m[性能统计]")
-        print(f"首Token延迟: {metrics['first_token'] - metrics['start_time']:.2f}s")
-        print(f"总生成时间: {generation_time:.2f}s")
-        print(f"总Token数量: {metrics['total_tokens']}")
-        print(f"生成速度: {metrics['total_tokens'] / generation_time:.1f} tokens/s")
-        print(f"端到端速度: {metrics['total_tokens'] / total_time:.1f} tokens/s")
-        print(f"平均ITL: {avg_itl_ms:.1f} ms/token\033[0m")
-
-    def _render_markdown(self, text: str):
-        """使用 rich 渲染 Markdown 并打印"""
-        if self.markdown_enabled and RICH_AVAILABLE:
-            console = Console()
-            md = Markdown(text)
-            console.print(md)
-        else:
-            # 纯文本输出
-            print(text)
-
-    def chat_non_streaming(self, prompt: str):
-        """非流式对话：收集完整回复，支持 Markdown 渲染"""
-        session = self.sessions.sessions[self.current_session]
-        session["messages"].append({"role": "user", "content": prompt})
-
-        metrics = {
-            "start_time": time.time(),
-            "first_token": None,
-            "last_token": None,
-            "total_tokens": 0,
-            "avg_itl_ms": 0.0,
-        }
-
-        request_body = {
-            "model": self.model,
-            "messages": session["messages"],
-            "stream": False,  # 非流式
-            "temperature": self.config.config["temperature"],
-            "top_p": self.config.config["top_p"],
-            "max_tokens": self.config.config["max_tokens"],
-        }
-
-        retries = 0
-        last_exception = None
-        response = None
-        while retries <= MAX_RETRIES:
-            try:
-                response = requests.post(
-                    f"{self.api_url}/chat/completions",
-                    headers=self.headers,
-                    json=request_body,
-                    timeout=60,
-                )
-                response.raise_for_status()
-                break
-            except Exception as e:
-                last_exception = e
-                retries += 1
-                if retries > MAX_RETRIES:
-                    break
-                wait_time = RETRY_BACKOFF_FACTOR ** retries
-                print(f"\033[33m[请求失败，{wait_time:.1f}秒后进行第{retries}次重试...]\033[0m")
-                time.sleep(wait_time)
-
-        if response is None:
-            print(f"\n\033[31m请求失败（重试{MAX_RETRIES}次后）: {last_exception}\033[0m")
-            session["messages"].pop()
-            return
-
-        try:
-            data = response.json()
-            assistant_reply = data["choices"][0]["message"]["content"]
-            usage = data.get("usage", {})
-            total_tokens = usage.get("total_tokens", 0)
-
-            # 更新指标（非流式无法精确计算首token延迟等，做近似）
-            now = time.time()
-            metrics["first_token"] = now
-            metrics["last_token"] = now
-            metrics["total_tokens"] = total_tokens
-            session["token_usage"] += total_tokens
-            session["metrics"] = metrics
-
-            # 输出助手回复（支持 Markdown 渲染）
-            print("\033[32mAssistant:\033[0m ")
-            self._render_markdown(assistant_reply)
-
-            # 保存对话
-            session["messages"].append({"role": "assistant", "content": assistant_reply})
-            self._append_to_log(prompt, assistant_reply)
-
-            # 性能统计（非流式缺少细粒度时间，仅显示基本信息）
-            print(f"\n\033[33m[性能统计]")
-            print(f"总耗时: {now - metrics['start_time']:.2f}s")
-            print(f"总Token数量: {total_tokens}")
-            print(f"生成速度: {total_tokens / (now - metrics['start_time']):.1f} tokens/s\033[0m")
-
-        except Exception as e:
-            print(f"\n\033[31m解析响应错误: {str(e)}\033[0m")
-            session["messages"].pop()
-
-    def chat_streaming(self, prompt: str):
-        """流式对话（原始模式，不支持 Markdown 实时渲染）"""
-        session = self.sessions.sessions[self.current_session]
-        session["messages"].append({"role": "user", "content": prompt})
-
-        metrics = {
-            "start_time": time.time(),
-            "first_token": None,
-            "last_token": None,
-            "total_tokens": 0,
-            "avg_itl_ms": 0.0,
-        }
-
-        request_body = {
-            "model": self.model,
-            "messages": session["messages"],
-            "stream": True,
-            "temperature": self.config.config["temperature"],
-            "top_p": self.config.config["top_p"],
-            "max_tokens": self.config.config["max_tokens"],
-        }
-
-        retries = 0
-        last_exception = None
-        response = None
-        while retries <= MAX_RETRIES:
-            try:
-                response = requests.post(
-                    f"{self.api_url}/chat/completions",
-                    headers=self.headers,
-                    json=request_body,
-                    stream=True,
-                    timeout=30,
-                )
-                response.raise_for_status()
-                break
-            except Exception as e:
-                last_exception = e
-                retries += 1
-                if retries > MAX_RETRIES:
-                    break
-                wait_time = RETRY_BACKOFF_FACTOR ** retries
-                print(f"\033[33m[请求失败，{wait_time:.1f}秒后进行第{retries}次重试...]\033[0m")
-                time.sleep(wait_time)
-
-        if response is None:
-            print(f"\n\033[31m请求失败（重试{MAX_RETRIES}次后）: {last_exception}\033[0m")
-            session["messages"].pop()
-            return
-
-        try:
-            print("\033[32mAssistant:\033[0m ", end="", flush=True)
-            full_response = []
-            prev_time = None
-            interval_sum = 0.0
-            interval_count = 0
-
-            for chunk in response.iter_lines():
-                if chunk:
-                    data = chunk.decode("utf-8").lstrip("data: ").strip()
-                    if not data or data == "[DONE]":
-                        continue
-                    try:
-                        json_data = json.loads(data)
-                        content = (
-                            json_data.get("choices", [{}])[0]
-                            .get("delta", {})
-                            .get("content", "")
-                        )
-                    except json.JSONDecodeError:
-                        continue
-
-                    if content:
-                        now = time.time()
-                        metrics["total_tokens"] += len(content)
-                        metrics["last_token"] = now
-                        if not metrics["first_token"]:
-                            metrics["first_token"] = now
-
-                        if prev_time is not None:
-                            interval = now - prev_time
-                            interval_sum += interval
-                            interval_count += 1
-                        prev_time = now
-
-                        print(content, end="", flush=True)
-                        full_response.append(content)
-
-            if interval_count > 0:
-                metrics["avg_itl_ms"] = (interval_sum / interval_count) * 1000.0
-
-            assistant_reply = "".join(full_response)
-            session["messages"].append({"role": "assistant", "content": assistant_reply})
-            session["token_usage"] += metrics["total_tokens"]
-            session["metrics"] = metrics
-
-            self._append_to_log(prompt, assistant_reply)
-            self._show_metrics(metrics)
-
-        except Exception as e:
-            print(f"\n\033[31m流式处理错误: {str(e)}\033[0m")
-            session["messages"].pop()
-        finally:
-            response.close()
-
-    def send_message(self, prompt: str):
-        """根据当前模式选择发送方式"""
-        if self.streaming_mode:
-            self.chat_streaming(prompt)
-        else:
-            self.chat_non_streaming(prompt)
-
-
-def interactive_setup():
-    print("\033[33m=== 大模型对话客户端配置 ===\033[0m\n")
-    api_url = input("API Base URL [https://api.openai.com]: ").strip()
-    if not api_url:
-        api_url = "https://api.openai.com"
-    api_key = input("API Key [从环境变量/配置文件读取]: ").strip()
-    if not api_key:
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        if not api_key:
-            config_file = os.path.expanduser("~/.chatllm_config.json")
-            if os.path.exists(config_file):
-                try:
-                    with open(config_file, "r") as f:
-                        config = json.load(f)
-                        api_key = config.get("api_key", "key")
-                except:
-                    api_key = "key"
-            else:
-                api_key = "key"
-    model = input("模型名称 [gpt-3.5-turbo]: ").strip()
-    if not model:
-        model = "gpt-3.5-turbo"
-    return api_url, api_key, model
-
-
-if __name__ == "__main__":
-    parser = ArgumentParser(description="增强版大模型对话客户端")
-    parser.add_argument("--base-url", help="API服务地址")
-    parser.add_argument("--api-key", help="API认证密钥")
-    parser.add_argument("--model", help="模型名称")
-    parser.add_argument("-i", "--interactive", action="store_true", help="交互式配置")
-    args = parser.parse_args()
-
-    config = ConfigManager()
-
-    if args.base_url:
-        config.update(api_url=args.base_url)
-    if args.api_key:
-        config.update(api_key=args.api_key)
-    if args.model:
-        config.update(model=args.model)
-
-    if args.interactive:
-        api_url, api_key, model = interactive_setup()
-        config.update(api_url=api_url, api_key=api_key, model=model)
-
-    client = ChatClient(config)
-
-    if not args.model:
-        client.prompt_for_model_selection()
-
-    print(f"\n\033[33m{'=' * 50}")
-    print(f"增强版大模型对话客户端 v{VERSION}")
-    print(f"{'=' * 50}\033[0m")
-    print(f"\n当前配置:")
-    print(f"  API URL: {client.api_url}")
-    print(f"  Model: {client.model}")
-    print(f"  流式模式: {'开启' if client.streaming_mode else '关闭'} (输入 /stream 切换)")
-    if not client.streaming_mode and client.markdown_enabled:
-        print(f"  Markdown渲染: 已启用 (输入 /markdown 切换)")
-    print(f"\n输入 \033[36m/help\033[0m 查看帮助, \033[36mexit\033[0m 退出\n")
-
+import os
+import time
+import platform
+from typing import ClassVar, Optional
+from openai import OpenAI
+from rich.text import Text
+from rich.markdown import Markdown
+from rich.console import Group
+from rich.table import Table
+from rich.box import SQUARE
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Collapsible, Header, Input, Label, ListItem, ListView, Static, TextArea
+from textual.worker import get_current_worker
+# macOS CJK 输入法兼容
+if platform.system() == "Darwin":
     try:
-        while True:
-            try:
-                user_input = input("\033[34mYou:\033[0m ")
-            except KeyboardInterrupt:
-                print("\n\033[33m对话已终止\033[0m")
-                break
-            except EOFError:
-                print("\n\033[33m再见!\033[0m")
-                break
-
-            if user_input.lower() in ("exit", "quit"):
-                break
-
-            if not user_input.strip():
-                continue
-
-            if client._handle_command(user_input):
-                continue
-
-            client.send_message(user_input)
-
-    finally:
+        import textual.constants
+        textual.constants.DISABLE_KITTY_KEY = True
+    except Exception:
         pass
+
+def _restore_iexten() -> None:
+    """Restore IEXTEN termios flag on macOS so IME input works.
+
+    Textual clears IEXTEN to support certain key combinations, but on
+    macOS that also disables the system's IME composition engine.
+    """
+    if platform.system() != "Darwin":
+        return
+    import sys
+    import termios
+    try:
+        fd = sys.stdin.fileno()
+        attrs = termios.tcgetattr(fd)
+        attrs[3] |= termios.IEXTEN
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception:
+        pass
+
+VERSION = "v2.7"
+# ── 工具函数 & 持久化 ─────────────────────────────────────
+def _format_time(s: float) -> str:
+    return f"{s*1000:.0f}ms" if s < 1 else f"{s:.2f}s"
+def _get_hist_path() -> str:
+    d = os.path.expanduser("~/.config")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "chatllm_input.log")
+def _load_hist() -> list:
+    try:
+        with open(_get_hist_path()) as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except Exception:
+        return []
+def _save_hist(t: str):
+    if t:
+        open(_get_hist_path(), "a").write(json.dumps(t, ensure_ascii=False) + "\n")
+def _get_conv_dir() -> str:
+    d = os.path.expanduser("~/.chatllm/conversations")
+    os.makedirs(d, exist_ok=True)
+    return d
+def _save_conv(conv: list, model: str):
+    if len(conv) <= 1:
+        return
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    p = os.path.join(_get_conv_dir(), f"chat_{ts}.json")
+    try:
+        json.dump({"model": model, "messages": conv}, open(p, "w"), ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+def _list_conv() -> list:
+    d = _get_conv_dir()
+    try:
+        return [
+            {"file": f, "data": json.load(open(os.path.join(d, f)))}
+            for f in sorted(os.listdir(d), reverse=True)
+            if f.endswith(".json")
+        ]
+    except Exception:
+        return []
+# ── 增强型 Markdown 渲染器 (表格美化核心逻辑) ───────────────────
+def parse_markdown_table_to_rich(lines: list) -> Optional[Table]:
+    """
+    将 Markdown 表格文本行解析为 Rich Table 对象。
+    使用最简单的参数组合，确保兼容性。
+    """
+    if len(lines) < 2:
+        return None
+    header_line = lines[0]
+    if not header_line.strip().startswith("|"):
+        return None
+    headers = [h.strip() for h in header_line.strip("|").split("|")]
+    sep_line = lines[1]
+    if not ("---" in sep_line or ":--" in sep_line):
+        return None
+    try:
+        table = Table(box=SQUARE, show_header=True, header_style="bold cyan")
+        for h in headers:
+            table.add_column(h)
+        for line in lines[2:]:
+            if not line.strip():
+                continue
+            if not line.strip().startswith("|"):
+                break
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            while len(cells) < len(headers):
+                cells.append("")
+            table.add_row(*cells[:len(headers)])
+        return table
+    except Exception as e:
+        print(f"Table creation failed: {e}")
+        return None
+def smart_render_markdown(text: str):
+    """
+    智能渲染 Markdown：
+    1. 解包代码块中的表格。
+    2. 识别裸表格并渲染为带框 Rich Table。
+    3. 其他文本保持 Markdown 渲染。
+    """
+    lines = text.split("\n")
+    processed_lines = []
+    in_block = False
+    block_lang = ""
+    buffer = []
+    for line in lines:
+        if line.strip().startswith("```"):
+            if not in_block:
+                lang = line.strip()[3:].lower().strip()
+                in_block = True
+                block_lang = lang
+                buffer = []
+                continue
+            else:
+                content = "\n".join(buffer)
+                if block_lang in ("markdown", "text", "table", "") and "|" in content and "---" in content:
+                    processed_lines.append(content)
+                else:
+                    processed_lines.append(f"```{block_lang}")
+                    processed_lines.append(content)
+                    processed_lines.append("```")
+                in_block = False
+                block_lang = ""
+                buffer = []
+                continue
+        if in_block:
+            buffer.append(line)
+        else:
+            processed_lines.append(line)
+    if in_block:
+        content = "\n".join(buffer)
+        if block_lang in ("markdown", "text", "table", "") and "|" in content:
+            processed_lines.append(content)
+        else:
+            processed_lines.append(f"```{block_lang}")
+            processed_lines.append(content)
+    final_renderables = []
+    text_buffer = []
+    table_buffer = []
+    in_table = False
+    for line in processed_lines:
+        if line.strip().startswith("|"):
+            if not in_table:
+                in_table = True
+                table_buffer = []
+                if text_buffer:
+                    final_renderables.append(Markdown("\n".join(text_buffer)))
+                    text_buffer = []
+            table_buffer.append(line)
+        else:
+            if in_table:
+                rich_table = parse_markdown_table_to_rich(table_buffer)
+                if rich_table:
+                    final_renderables.append(rich_table)
+                else:
+                    final_renderables.append(Markdown("\n".join(table_buffer)))
+                in_table = False
+                table_buffer = []
+            text_buffer.append(line)
+    if in_table:
+        rich_table = parse_markdown_table_to_rich(table_buffer)
+        if rich_table:
+            final_renderables.append(rich_table)
+        else:
+            final_renderables.append(Markdown("\n".join(table_buffer)))
+    if text_buffer:
+        final_renderables.append(Markdown("\n".join(text_buffer)))
+    return Group(*final_renderables)
+# ── 组件 ─────────────────────────────────────────────────
+class CJKInput(TextArea):
+    """多行输入框：Enter提交，Shift+Enter换行，支持CJK和历史导航"""
+    def __init__(self, *args, **kwargs):
+        # TextArea 不支持 placeholder / disabled 参数，移除
+        kwargs.pop("placeholder", None)
+        kwargs.pop("disabled", None)
+        super().__init__(*args, **kwargs)
+        self._disabled = False
+    async def _on_key(self, event):
+        if self._disabled:
+            event.stop()
+            event.prevent_default()
+            return
+        # Enter (无 Shift) = 提交
+        # 注意：Textual 中 Shift+Enter 的 key 是 "shift+enter"，不会匹配 "enter"
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            if isinstance(self.app, ChatApp):
+                self.app.handle_submit(self.text)
+            return
+        # 在第一行按 Up = 历史上一条
+        if event.key == "up" and self.cursor_location[0] == 0:
+            event.stop()
+            event.prevent_default()
+            if isinstance(self.app, ChatApp):
+                self.app.action_history_prev()
+            return
+        # 在最后一行按 Down = 历史下一条
+        if event.key == "down" and self.cursor_location[0] >= self.document.line_count - 1:
+            event.stop()
+            event.prevent_default()
+            if isinstance(self.app, ChatApp):
+                self.app.action_history_next()
+            return
+    async def _on_paste(self, event) -> None:
+        """Insert IME-committed text (bracketed paste on macOS Terminal.app)."""
+        event.stop()
+        text = event.text
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+        text = "".join(ch for ch in text if ch >= " " or ch == "\n")
+        sel = self.selection
+        if sel.start == sel.end:
+            self.insert(text)
+        else:
+            self.replace(text, sel.start, sel.end)
+    def disable_input(self):
+        self._disabled = True
+        self.add_class("input-disabled")
+    def enable_input(self):
+        self._disabled = False
+        self.remove_class("input-disabled")
+        self.focus()
+    def clear_text(self):
+        self.text = ""
+    def watch_text(self, text):
+        try:
+            hint = self.app.query_one("#ml-hint", Static)
+        except Exception:
+            return
+        n = self.document.line_count - 2
+        if n > 0:
+            hint.update(f"▼ {n} more line(s)")
+        else:
+            hint.update("")
+    def set_text_and_focus_end(self, text):
+        self.text = text
+        last_line = self.document.line_count - 1
+        try:
+            last_col = len(self.document.get_line(last_line))
+        except Exception:
+            last_col = 0
+        self.move_cursor((last_line, last_col))
+class BaseModal(ModalScreen):
+    def key_escape(self):
+        self.dismiss(None)
+class ModelSelect(BaseModal):
+    def __init__(self, models, current=None):
+        super().__init__()
+        self.models = models
+    DEFAULT_CSS = """
+    ModelSelect { align: center middle; }
+    #d { width: 60; height: 80%; border: thick $primary; background: $surface; padding: 1 2; }
+    """
+    def compose(self) -> ComposeResult:
+        with Vertical(id="d"):
+            yield Label("Select Model")
+            yield Input(placeholder="Filter...", id="s")
+            yield ListView(*[ListItem(Label(m)) for m in self.models], id="l")
+    def on_mount(self):
+        self.query_one(Input).focus()
+    def on_input_changed(self, e):
+        if e.input.id == "s":
+            v = self.query_one(ListView)
+            v.clear()
+            for m in self.models:
+                if e.value.lower() in m.lower():
+                    v.append(ListItem(Label(m)))
+    def on_list_view_selected(self, e):
+        if e.item:
+            self.dismiss(e.item.query_one(Label).render().plain)
+class ResumeSelect(BaseModal):
+    def __init__(self, entries):
+        super().__init__()
+        self.entries = entries
+    DEFAULT_CSS = """
+    ResumeSelect { align: center middle; }
+    #d { width: 70; height: 80%; border: thick $primary; background: $surface; padding: 1 2; }
+    """
+    def compose(self) -> ComposeResult:
+        with Vertical(id="d"):
+            yield Label("Resume Session")
+            yield ListView(
+                *[ListItem(Label(e["data"].get("model", "?") + " - " + e["file"])) for e in self.entries],
+                id="l"
+            )
+    def on_list_view_selected(self, e):
+        if e.item:
+            self.dismiss(self.entries[e.list_view.index]["data"])
+class SearchModal(BaseModal):
+    def __init__(self, msgs):
+        super().__init__()
+        self.msgs = msgs
+        self.idx = []
+    DEFAULT_CSS = """
+    SearchModal { align: center top; }
+    #d { width: 80%; max-height: 60%; margin-top: 3; border: thick $secondary; background: $surface; padding: 1; }
+    """
+    def compose(self) -> ComposeResult:
+        with Vertical(id="d"):
+            yield Input(placeholder="Search...", id="s")
+            yield ListView(id="l")
+    def on_mount(self):
+        self.query_one(Input).focus()
+    def on_input_changed(self, e):
+        if e.input.id == "s":
+            v = self.query_one(ListView)
+            v.clear()
+            self.idx = []
+            for i, (r, c) in enumerate(self.msgs):
+                if e.value.lower() in c.lower():
+                    self.idx.append(i)
+                    v.append(ListItem(Label(f"[{r}] {c[:50]}")))
+    def on_list_view_selected(self, e):
+        self.dismiss(self.idx[e.list_view.index] if self.idx else None)
+    def on_input_submitted(self, e):
+        e.stop()
+# ── 主应用 ────────────────────────────────────────────────
+class ChatApp(App):
+    TITLE = f"LLM TUI Chat {VERSION}"
+    BINDINGS = [
+        Binding("ctrl+f", "search", "Search", priority=True),
+        Binding("ctrl+q", "quit", "Quit"),
+        Binding("escape", "cancel", "Stop/Close", priority=True),
+        Binding("pgup", "scroll_page_up", priority=True),
+        Binding("pgdn", "scroll_page_down", priority=True),
+        Binding("ctrl+up", "scroll_line_up", priority=True),
+        Binding("ctrl+down", "scroll_line_down", priority=True),
+    ]
+    CSS = """
+    Screen { layers: base overlay; }
+    #main { layout: vertical; height: 100%; }
+    #chat { height: 1fr; margin: 0 1; border: round $foreground 30%; overflow-y: auto; }
+    #msgs { width: 100%; height: auto; padding: 0 1; }
+    .msg { width: 100%; margin: 0 0 1 0; text-align: left; }
+    .sep { width: 100%; height: 1; color: $foreground 40%; margin: 0; }
+    .new { color: $primary; text-style: bold; margin: 1 0; }
+    .meta { color: $foreground 60%; text-style: italic; margin: 0 0 1 0; padding: 0 1; }
+    Collapsible { border: round $primary 30%; margin: 0 0 1 0; padding: 0 1; }
+    .think { color: $foreground 60%; text-style: italic; }
+    #in { dock: bottom; height: auto; margin: 0 1 1 1; }
+    #ci {
+        height: 4;
+        border: round $primary;
+        padding: 0 1;
+    }
+    #ml-hint {
+        height: 1;
+        color: $accent;
+        padding: 0 1;
+        text-style: italic;
+    }
+    #ci.input-disabled {
+        border: round $foreground 30%;
+        color: $foreground 40%;
+    }
+    #input-hint {
+        dock: bottom;
+        height: 1;
+        color: $foreground 50%;
+        padding: 0 1;
+        text-style: italic;
+    }
+    #st { dock: bottom; height: 1; padding: 0 1; }
+    """
+    def __init__(self, args):
+        super().__init__()
+        self.args = args
+        self.client = None
+        self.model = ""
+        self.conv = []
+        self.msgs = []
+        self.hist = _load_hist()
+        self.h_idx = len(self.hist)
+        self.h_save = ""
+        self.turn = 0
+        self.worker = None
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with Vertical(id="main"):
+            with ScrollableContainer(id="chat"):
+                yield Vertical(id="msgs")
+            yield Static("Enter 发送 | Shift+Enter 换行 | Up/Down 历史 | /new /model /resume /quit", id="input-hint")
+            with Horizontal(id="in"):
+                yield CJKInput(text="", id="ci", soft_wrap=True, show_line_numbers=False)
+            yield Static("", id="ml-hint")
+            yield Static(id="st")
+    def on_mount(self):
+        _restore_iexten()
+        self.client = OpenAI(base_url=self.args.base_url, api_key=self.args.api_key)
+        self.run_worker(self._fetch_models, thread=True)
+    def _fetch_models(self):
+        try:
+            models = sorted(m.id for m in self.client.models.list().data)
+        except Exception as e:
+            self.call_from_thread(self._update, f"Err: {e}")
+            return
+        if self.args.model in models:
+            self.call_from_thread(self._set_model, self.args.model)
+        else:
+            self.call_from_thread(lambda: self.push_screen(ModelSelect(models), self._set_model))
+    def _set_model(self, m):
+        if not m:
+            self._update("No model.")
+            return
+        self.model = m
+        self.conv = [{"role": "system", "content": self.args.system}]
+        self.msgs = []
+        self.turn = 0
+        self.query_one("#msgs").remove_children()
+        self._update(f"Model: {m}")
+        self.query_one(CJKInput).enable_input()
+    def _update(self, t):
+        self.query_one("#st").update(t)
+    def _add(self, role, text, cls="msg"):
+        c = self.query_one("#msgs")
+        if self.turn > 0 and role == "user":
+            c.mount(Static(Text("-" * 50, style="dim"), classes="sep"))
+        if role == "new":
+            c.mount(Static(Text(f"=== {text} ===", style="bold blue"), classes="new"))
+        else:
+            h = Text.assemble(
+                (role.upper(), "bold green" if role == "assistant" else "bold blue"),
+                "\n"
+            )
+            renderable = smart_render_markdown(text) if role == "assistant" else Markdown(text)
+            if role == "system":
+                c.mount(Static(Text(f"System: {text}", style="italic dim"), classes=cls))
+            elif role == "user" and "\n" in text.strip():
+                # ── 多行用户消息：折叠显示 ──
+                line_count = text.strip().count("\n") + 1
+                first_line = text.strip().split("\n")[0]
+                preview = first_line[:50] + ("..." if len(first_line) > 50 else "")
+                title = f"USER ({line_count} lines): {preview}"
+                content = Static(Group(h, renderable), classes=cls)
+                collapsible = Collapsible(
+                    content,
+                    title=title,
+                    collapsed=True
+                )
+                c.mount(collapsible)
+            else:
+                c.mount(Static(Group(h, renderable), classes=cls))
+        self.turn += 1
+        self._scroll()
+    def _scroll(self):
+        self.call_after_refresh(
+            lambda: self.set_timer(0.02, lambda: self.query_one("#chat").scroll_end(animate=False))
+        )
+    def handle_submit(self, text):
+        """处理输入提交（由 CJKInput 的 Enter 键触发）"""
+        t = text.strip()
+        if not t:
+            return
+        self._save_hist(t)
+        if t.startswith("/"):
+            self._cmd(t)
+        else:
+            self._ask(t)
+        self.query_one(CJKInput).clear_text()
+    def _cmd(self, c):
+        c = c.lower()
+        if c in ("/new", "/clear"):
+            self._add("new", "NEW SESSION")
+            self.conv = [{"role": "system", "content": self.args.system}]
+            self.msgs = []
+            self.turn = 0
+        elif c in ("/model", "/m"):
+            try:
+                models = [m.id for m in self.client.models.list().data]
+                self.push_screen(ModelSelect(models), self._set_model)
+            except Exception as e:
+                self._update(f"Err: {e}")
+        elif c in ("/resume", "/r"):
+            self.push_screen(ResumeSelect(_list_conv()), self._resume)
+        elif c in ("/out", "/save"):
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            fn = f"chat_{ts}.md"
+            try:
+                open(fn, "w").write(json.dumps(self.conv, indent=2))
+                self._add("system", f"Saved to {fn}")
+            except Exception as e:
+                self._add("system", f"Save failed: {e}")
+        elif c in ("/quit", "/q"):
+            self.exit()
+        else:
+            self._add("system", "Unknown cmd")
+    def _resume(self, d):
+        if not d:
+            return
+        self._set_model(d.get("model", self.model))
+        msgs = d.get("messages", [])
+        for m in msgs:
+            if m["role"] != "system":
+                self._add(m["role"], m["content"])
+                self.msgs.append((m["role"], m["content"]))
+        self.conv = msgs
+    def _ask(self, text):
+        self.conv.append({"role": "user", "content": text})
+        self.msgs.append(("user", text))
+        self._add("user", text)
+        self.query_one(CJKInput).disable_input()
+        self._update("Thinking...")
+        self.worker = self.run_worker(self._stream, thread=True)
+    def _stream(self):
+        w = get_current_worker()
+        mc = self.query_one("#msgs")
+
+        def _make_widgets():
+            th_w = Static(Text("...", style="dim italic"), classes="think")
+            th_c = Collapsible(th_w, title="Thinking", collapsed=False)
+            ans_w = Static(Group(Text.assemble(("Assistant", "bold green"), "\n"), Text("|")), classes="msg")
+            mc.mount(th_c, ans_w)
+            self._scroll()
+            return th_w, th_c, ans_w
+
+        th_w, th_c, ans_w = self.call_from_thread(_make_widgets)
+        full, think, usage = "", "", None
+        t_start = time.perf_counter()
+        t_first = None
+        ts = []
+        try:
+            stream = self.client.chat.completions.create(
+                model=self.model,
+                messages=self.conv,
+                stream=True,
+                temperature=self.args.temperature,
+                stream_options={"include_usage": True}
+            )
+            for chunk in stream:
+                if w.is_cancelled:
+                    stream.close()
+                    break
+                if chunk.usage:
+                    usage = chunk.usage
+                if not chunk.choices:
+                    continue
+                d = chunk.choices[0].delta
+                if (rc := getattr(d, "reasoning_content", None) or getattr(d, "reasoning", None)):
+                    think += rc
+                    self.call_from_thread(th_w.update, Text(think, style="dim italic"))
+                if d.content:
+                    now = time.perf_counter()
+                    if not t_first:
+                        t_first = now
+                    ts.append(now)
+                    full += d.content
+                    self.call_from_thread(
+                        ans_w.update,
+                        Group(
+                            Text.assemble(("Assistant", "bold green"), "\n"),
+                            smart_render_markdown(full) if full else Text("|")
+                        )
+                    )
+        except Exception as e:
+            self.call_from_thread(self._update, f"Err: {e}")
+            return
+        t_end = time.perf_counter()
+        if w.is_cancelled:
+            self.call_from_thread(lambda: setattr(th_c, "collapsed", True) if think else th_c.remove())
+        else:
+            self.call_from_thread(lambda: setattr(th_c, "collapsed", True))
+            ttft = (t_first - t_start) if t_first else 0
+            pt, ct = (usage.prompt_tokens, usage.completion_tokens) if usage else (0, len(ts))
+            gt = (t_end - t_first) if t_first else 0
+            total_t = t_end - t_start
+            avg_interval = 0
+            if len(ts) >= 2:
+                intervals = [ts[i+1] - ts[i] for i in range(len(ts)-1)]
+                avg_interval = sum(intervals) / len(intervals)
+            speed = (ct / gt) if gt > 0 else 0
+            meta = (
+                f"TTFT: {_format_time(ttft)}"
+                f" | TPOT: {avg_interval*1000:.1f}ms"
+                f" | tok/s: {speed:.1f}"
+                f" | in: {pt}"
+                f" | out: {ct}"
+                f" | total: {_format_time(total_t)}"
+            )
+            self.call_from_thread(lambda: mc.mount(Static(Text(meta, style="dim italic"), classes="meta")))
+        self.call_from_thread(self._done, full)
+    def _done(self, full):
+        self.conv.append({"role": "assistant", "content": full})
+        self.msgs.append(("assistant", full))
+        self.query_one(CJKInput).enable_input()
+        self._update(f"Model: {self.model}")
+        _save_conv(self.conv, self.model)
+        self.worker = None
+    def action_cancel(self):
+        if self.worker and self.worker.is_running:
+            self.worker.cancel()
+            self._update("Stopped.")
+        elif self.screen is not self:
+            self.pop_screen()
+    def action_search(self):
+        if self.msgs:
+            self.push_screen(SearchModal(self.msgs), lambda i: self._update(f"Found #{i+1}") if i is not None else None)
+    def action_scroll_page_up(self):
+        self.query_one("#chat").scroll_page_up()
+    def action_scroll_page_down(self):
+        self.query_one("#chat").scroll_page_down()
+    def action_scroll_line_up(self):
+        self.query_one("#chat").scroll_relative(y=-3)
+    def action_scroll_line_down(self):
+        self.query_one("#chat").scroll_relative(y=3)
+    def _save_hist(self, t):
+        if t and (not self.hist or self.hist[-1] != t):
+            self.hist.append(t)
+            self.h_idx = len(self.hist)
+            _save_hist(t)
+    def action_history_prev(self):
+        if not self.hist:
+            return
+        if self.h_idx >= len(self.hist):
+            self.h_save = self.query_one(CJKInput).text
+        if self.h_idx > 0:
+            self.h_idx -= 1
+            self.query_one(CJKInput).set_text_and_focus_end(self.hist[self.h_idx])
+    def action_history_next(self):
+        if self.h_idx < len(self.hist) - 1:
+            self.h_idx += 1
+            self.query_one(CJKInput).set_text_and_focus_end(self.hist[self.h_idx])
+        else:
+            self.query_one(CJKInput).set_text_and_focus_end(self.h_save)
+            self.h_idx = len(self.hist)
+def main():
+    parser = argparse.ArgumentParser(description=f"Terminal TUI LLM Chat Tool {VERSION}")
+    parser.add_argument("--base-url", required=True, help="API endpoint URL")
+    parser.add_argument("--api-key", required=True, help="API Key")
+    parser.add_argument("--model", default=None, help="Model name")
+    parser.add_argument("--temperature", type=float, default=0.7, help="Temperature")
+    parser.add_argument("--system", default="You are a helpful assistant.", help="System prompt")
+    args = parser.parse_args()
+    app = ChatApp(args)
+    app.run()
+if __name__ == "__main__":
+    main()
