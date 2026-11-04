@@ -1,0 +1,18 @@
+# 原始压测数据(benchmark_summary.json/run.log 等, 数百 MB)不入仓;
+# 只保留图表/CSV/REPORT/meta 快照
+results/**
+!results/*/
+!results/**/charts/
+!results/**/charts/**
+!results/**/*.csv
+!results/**/REPORT.md
+!results/**/meta/
+!results/**/meta/**
+
+# Python
+__pycache__/
+*.pyc
+
+# 凭据(严禁入仓)
+.secrets/
+*token*
