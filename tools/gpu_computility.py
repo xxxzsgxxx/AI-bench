@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
 GPU Computility Test (v34)
+
+注意：新测量请用 gpu_compute_probe.py。本文件保留备查。
+本工具已知的三处口径问题：INT8 走 matmul(a.float(), b.float()) 量到的是
+FP32 算力；INT4 量到的是反量化开销；全程无数值校验，测到「算错但更快」
+也会当成绩。gpu_compute_probe.py 对这些逐项做了修正。
 - v34: auto-install missing deps, improved report, ref GPU specs updated
 - v22: nvmath-python cross-validation support
 - v21 fixes: 9 bugfixes (OOM del, fp8 mem, A100 cores, tf32, monotonic, cache, bw, dmon, JSON)

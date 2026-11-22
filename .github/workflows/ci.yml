@@ -19,7 +19,15 @@ jobs:
         run: chmod +x *.sh modules/**/*.sh examples/*.sh
         
       - name: Run ShellCheck
-        run: shellcheck --severity=warning ./*.sh modules/**/*.sh
-        
+        run: shellcheck --severity=warning ./*.sh modules/**/*.sh tools/*.sh
+
+      - name: Check Python syntax
+        run: python3 -m compileall -q tools/*.py
+
+      - name: Run tool self-checks
+        run: |
+          python3 tools/gpu_compute_probe.py --list-paths
+          bash -n tools/build_int8lt.sh
+
       - name: Execute test cases
         run: ./examples/hardware_demo.sh

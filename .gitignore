@@ -32,3 +32,8 @@ old/
 
 # Vim 撤销文件
 *.un~
+
+# Python 缓存与编译产物
+__pycache__/
+*.pyc
+*.so
