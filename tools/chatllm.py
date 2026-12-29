@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""chatllm.py — Textual TUI 大模型对话工具 (v2.8)
+"""chatllm.py — Textual TUI 大模型对话工具 (v2.9)
 
 用法：
+    python chatllm.py --base-url http://127.0.0.1:8000/v1 --model my-model            # 本地服务可不带 key
     python chatllm.py --base-url http://127.0.0.1:8000/v1 --api-key sk-xxx --model my-model
     python chatllm.py --check-deps      # 只做依赖自检
     python chatllm.py --version
@@ -18,6 +19,8 @@
 4. 表格渲染：Markdown 表格转 Rich Table（SQUARE 边框、自动换行），支持代码块里包裹的表格。
 5. 支持流式输出、Esc 中断、思考过程折叠、输入历史、会话恢复、多行粘贴、多行消息折叠。
 6. 修复文件句柄泄漏、会话/搜索列表空选崩溃、/out 写出 JSON 却用 .md 后缀等健壮性问题。
+7. api-key 不再是必填项，本地不校验 key 的服务可以直接启动。
+8. 流式输出时视图与滚动条自动跟随最新内容；手动上翻查看历史时不会抢滚动。
 """
 from __future__ import annotations
 
@@ -33,7 +36,10 @@ import time
 from pathlib import Path
 from typing import Optional
 
-VERSION = "v2.8"
+VERSION = "v2.9"
+
+# 未提供 api-key 时传给 SDK 的占位值：openai 客户端要求非空字符串，本地服务一般不校验
+PLACEHOLDER_API_KEY = "EMPTY"
 
 
 # ── 依赖自检 ────────────────────────────────────────────────
@@ -688,7 +694,10 @@ class ChatApp(App):
 
     def on_mount(self) -> None:
         _restore_iexten()
-        self.client = OpenAI(base_url=self.args.base_url, api_key=self.args.api_key)
+        self.client = OpenAI(
+            base_url=self.args.base_url,
+            api_key=self.args.api_key or PLACEHOLDER_API_KEY,
+        )
         self.run_worker(self._fetch_models, thread=True)
 
     # ── 线程安全的小工具 ────────────────────────────────
@@ -784,6 +793,19 @@ class ChatApp(App):
             return Group(header, Text("|"))
         return Group(header, _assistant_renderable(text))
 
+    def _chat_view(self):
+        return self.query_one("#chat", ScrollableContainer)
+
+    def _at_bottom(self) -> bool:
+        """视图是否仍贴在最底部；用户手动上翻看历史时返回 False。"""
+        try:
+            container = self._chat_view()
+        except Exception:
+            return False
+        if not container.max_scroll_y:
+            return True
+        return container.scroll_offset.y >= container.max_scroll_y - 1
+
     def _scroll(self) -> None:
         self.call_after_refresh(self._scroll_soon)
 
@@ -792,9 +814,16 @@ class ChatApp(App):
 
     def _scroll_end(self) -> None:
         try:
-            self.query_one("#chat").scroll_end(animate=False)
+            self._chat_view().scroll_end(animate=False)
         except Exception:
             pass
+
+    def _apply_stream_update(self, widget, renderable) -> None:
+        """流式渲染一帧：写入控件内容，视图原本在底部就把滚动条跟到最新内容。"""
+        follow = self._at_bottom()
+        widget.update(renderable)
+        if follow:
+            self.call_after_refresh(self._scroll_end)
 
     # ── 输入提交与命令 ──────────────────────────────────
     def handle_submit(self, text: str) -> None:
@@ -949,14 +978,18 @@ class ChatApp(App):
                     if reasoning:
                         think += reasoning
                         if think_throttle.ready():
-                            self._safe_ui(think_widget.update, Text(think, style="dim italic"))
+                            self._safe_ui(
+                                self._apply_stream_update, think_widget, Text(think, style="dim italic")
+                            )
                     content = getattr(delta, "content", None)
                     if content:
                         stamps.append(now)
                         full += content
                         if len(full) - last_rendered_len >= self.STREAM_RENDER_MIN_CHARS and answer_throttle.ready():
                             last_rendered_len = len(full)
-                            self._safe_ui(answer_widget.update, self._answer_body(full))
+                            self._safe_ui(
+                                self._apply_stream_update, answer_widget, self._answer_body(full)
+                            )
             finally:
                 close = getattr(stream, "close", None)
                 if callable(close):
@@ -996,12 +1029,15 @@ class ChatApp(App):
 
     def _finish_stream(self, full, think, meta, cancelled, think_panel, answer_widget) -> None:
         """主线程收尾：补最后一帧内容、折叠思考块、追加指标行。"""
+        follow = self._at_bottom()
         answer_widget.update(self._answer_body(full))
         if think:
             think_panel.collapsed = True
         else:
             think_panel.remove()
         self.query_one("#msgs").mount(Static(Text(meta, style="dim italic"), classes="meta"))
+        if follow:
+            self.call_after_refresh(self._scroll_end)
         self._done(full, cancelled)
 
     def _on_stream_error(self, message: str, think_panel, answer_widget) -> None:
@@ -1094,7 +1130,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--api-key",
         default=os.environ.get("OPENAI_API_KEY"),
-        help="API Key（默认取环境变量 OPENAI_API_KEY）",
+        help="API Key（默认取环境变量 OPENAI_API_KEY；本地服务不校验时可留空）",
     )
     parser.add_argument("--model", default=None, help="Model name")
     parser.add_argument("--temperature", type=float, default=0.7, help="Temperature")
@@ -1106,8 +1142,8 @@ def parse_args(argv=None):
         return args
     if not args.base_url:
         parser.error("缺少 --base-url（或环境变量 OPENAI_BASE_URL）")
-    if not args.api_key:
-        parser.error("缺少 --api-key（或环境变量 OPENAI_API_KEY）")
+    # api-key 允许留空：本地不校验 key 的服务直接放行，空字符串统一收敛成 None
+    args.api_key = (args.api_key or "").strip() or None
     return args
 
 
