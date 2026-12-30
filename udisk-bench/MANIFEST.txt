@@ -1,0 +1,3 @@
+udisk-bench portable NVIDIA GPU server benchmark
+version: 1.0
+entrypoint: run_all.sh
